@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect } from "react";
+import { useState, useMemo, useRef, useEffect, createElement as ce } from "react";
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // DATOS — reemplaza estas entradas con los datos completos de tu sistema
@@ -6508,7 +6508,7 @@ const PROFESIONALES = new Map([
   ["1065","ANA ALICIA SANHUEZA MARDONES"],
   ["4245","CARLOS ALBERTO SANHUEZA NAVARRO"],
   ["929","NICOLAS ANTONIO SANHUEZA PENA"],
-  ["2648","HÉCTOR ​ADRIÁN SANHUEZA BURGOS"],
+  ["2648","HÉCTOR ADRIÁN SANHUEZA BURGOS"],
   ["5975","FRANCISCA JAVIERA SANHUEZA LOPEZ"],
   ["3374","JOSCHUA ISAI SANHUEZA SCHAEFFER"],
   ["6776","JULIANNYS ELENA SANOJA PÉREZ"],
@@ -8483,6 +8483,503 @@ function expandirBloquesDacion(bloques, escalonada) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// SEMANAS IGUALES (PATRONES) Y REVISIÓN DE TOPES DE CUPO
+// ═══════════════════════════════════════════════════════════════════════════════
+const PATRON_COLORS = ["#1d4ed8", "#c2410c", "#7c3aed", "#0f766e", "#be185d", "#854d0e", "#334155", "#15803d"];
+function colorPatron(letra) {
+  let n = 0;
+  for (const ch of letra) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return PATRON_COLORS[(n - 1) % PATRON_COLORS.length];
+}
+function letraPatron(i) {
+  let s = "";
+  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s;
+  return s;
+}
+function unirY(lista) {
+  return lista.length < 2 ? lista.join("") : `${lista.slice(0, -1).join(", ")} y ${lista[lista.length - 1]}`;
+}
+// [1,2,3,5] -> "semanas 1 a 3 y 5"
+function textoSemanas(nums) {
+  const rangos = [];
+  nums.forEach((n) => {
+    const u = rangos[rangos.length - 1];
+    if (u && n === u[1] + 1) u[1] = n;
+    else rangos.push([n, n]);
+  });
+  const partes = [];
+  rangos.forEach(([a, b]) => {
+    if (b - a === 1) partes.push(String(a), String(b));
+    else partes.push(a === b ? String(a) : `${a} a ${b}`);
+  });
+  return `${nums.length === 1 ? "semana" : "semanas"} ${unirY(partes)}`;
+}
+function textoDias(dias) {
+  return unirY(dias.map((d) => d.toLowerCase()));
+}
+function minAHora(m) {
+  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+function fechaLocalISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+// Compara las semanas por día, hora, intervalo, tipo y cantidad de cupos.
+// Las semanas cortadas por el inicio o término del período se comparan solo en sus días disponibles.
+function calcularPatrones(bloquesValidos, semanas, diasDisponibles, escalonada) {
+  if (semanas.length < 2 || !bloquesValidos.some((b) => b.semana)) return null;
+  const expandidos = expandirBloquesDacion(bloquesValidos, escalonada);
+  const info = semanas.map((s) => {
+    const disp = diasDisponibles(s.num);
+    const firma = {};
+    let hayCupos = false;
+    DIAS.forEach((d) => {
+      const filas = disp.includes(d) ? expandidos.filter((b) => b.dia === d && (!b.semana || b.semana === s.num)) : [];
+      if (filas.length) hayCupos = true;
+      firma[d] = filas.map((b) => `${b.horaInicio}|${b.intervalo}|${tiposDe(b).map((t) => `${t.tipoCupo}:${t.cantidad}`).sort().join("+")}`).sort().join(";");
+    });
+    return { num: s.num, disp, firma, hayCupos, cortada: disp.length < 7, grupo: null, parcial: false };
+  });
+  const difieren = (a, b, dias) => dias.filter((d) => a.firma[d] !== b.firma[d]);
+  const grupos = [];
+  const agregar = (w) => {
+    const g = { base: w, semanas: [w] };
+    grupos.push(g);
+    w.grupo = g;
+  };
+  info.filter((w) => w.hayCupos && !w.cortada).forEach((w) => {
+    const g = grupos.find((x) => !difieren(x.base, w, DIAS).length);
+    if (g) {
+      g.semanas.push(w);
+      w.grupo = g;
+    } else agregar(w);
+  });
+  info.filter((w) => w.cortada).forEach((w) => {
+    const compatibles = grupos.filter((g) => g.base.cortada ? w.hayCupos && !difieren(g.base, w, DIAS).length : !difieren(g.base, w, w.disp).length);
+    const dist = (g) => Math.min(...g.semanas.map((x) => Math.abs(x.num - w.num)));
+    const g = compatibles.sort((a, b) => dist(a) - dist(b))[0];
+    if (!w.hayCupos) {
+      // Si el patrón tampoco atiende esos días, no es un olvido.
+      w.vacioNormal = !!g;
+      return;
+    }
+    if (g) {
+      w.parcial = difieren(g.base, w, DIAS).length > 0;
+      g.semanas.push(w);
+      w.grupo = g;
+    } else agregar(w);
+  });
+  grupos.forEach((g) => g.semanas.sort((a, b) => a.num - b.num));
+  grupos.sort((a, b) => a.semanas[0].num - b.semanas[0].num);
+  grupos.forEach((g, i) => g.letra = letraPatron(i));
+  const conCupos = info.filter((w) => w.grupo);
+  if (!conCupos.length) return null;
+  const principal = grupos.reduce((m, g) => g.semanas.length > m.semanas.length ? g : m, grupos[0]);
+  const porSemana = {};
+  info.forEach((w) => {
+    if (!w.grupo) {
+      porSemana[w.num] = { letra: "", texto: w.vacioNormal ? `sin cupos (solo ${textoDias(w.disp)})` : "SIN CUPOS, revisar", alerta: !w.vacioNormal };
+      return;
+    }
+    const g = w.grupo;
+    const cambia = g !== principal && !g.base.cortada && !principal.base.cortada ? difieren(g.base, principal.base, DIAS) : [];
+    let texto;
+    if (w.parcial) texto = `parcial (solo ${textoDias(w.disp)}), igual a sem ${g.base.num}`;
+    else if (w !== g.base) texto = `igual a sem ${g.base.num}`;
+    else {
+      texto = g.semanas.length > 1 ? "semana modelo" : "única, distinta a las demás";
+      if (conCupos.length === 1) texto = "única con cupos";
+      if (cambia.length) texto += cambia.length > 3 ? `; cambian ${cambia.length} días respecto de ${principal.letra}` : `; ${cambia.length > 1 ? "cambian" : "cambia"} ${textoDias(cambia)} respecto de ${principal.letra}`;
+    }
+    porSemana[w.num] = { letra: g.letra, texto, alerta: g.semanas.length === 1 && conCupos.length > 1 };
+  });
+  const sinCupos = info.filter((w) => !w.grupo && !w.vacioNormal).map((w) => w.num);
+  const total = conCupos.length;
+  let titulo;
+  if (total === 1) titulo = `Solo la semana ${conCupos[0].num} tiene cupos`;
+  else if (grupos.length === 1) titulo = sinCupos.length ? `Las ${total} semanas con cupos son iguales` : "Todas las semanas son iguales";
+  else if (grupos.length === total) titulo = "No hay semanas iguales: revisar cada una";
+  else titulo = `Hay ${grupos.length} patrones distintos en ${total} semanas`;
+  const lineas = total === 1 ? [] : grupos.map((g) => {
+    const p = g.semanas.filter((w) => w.parcial).map((w) => w.num);
+    return { letra: g.letra, texto: `${textoSemanas(g.semanas.map((w) => w.num))}${p.length ? ` (${textoSemanas(p)}: parcial por fechas del período)` : ""}` };
+  });
+  return {
+    titulo,
+    lineas,
+    sinCupos,
+    porSemana,
+    todasIguales: total > 1 && grupos.length === 1 && !sinCupos.length,
+    grupos: grupos.map((g) => ({ letra: g.letra, semanas: g.semanas.map((w) => w.num), parciales: g.semanas.filter((w) => w.parcial).map((w) => w.num) }))
+  };
+}
+function ChipPatron({ letra }) {
+  return ce("span", { style: { background: colorPatron(letra), color: "#fff", borderRadius: 4, padding: "1px 7px", fontWeight: 700, fontSize: 11 } }, letra);
+}
+function AvisoPatrones({ patrones }) {
+  if (!patrones) return null;
+  const ok = patrones.todasIguales;
+  return ce(
+    "div",
+    { style: { background: ok ? "#f0fdf4" : "#eff6ff", border: `1.5px solid ${ok ? "#86efac" : "#93c5fd"}`, borderRadius: 8, padding: "10px 12px", margin: "0 0 10px", fontSize: 12, color: "#0f172a" } },
+    ce("div", { style: { fontWeight: 700, fontSize: 13, color: ok ? "#166534" : "#1e3a8a", marginBottom: 4 } }, patrones.titulo),
+    patrones.lineas.map((l) => ce("div", { key: l.letra, style: { marginTop: 4 } }, ce(ChipPatron, { letra: l.letra }), ` Patrón ${l.letra}: ${l.texto}`)),
+    patrones.sinCupos.length > 0 && ce("div", { style: { marginTop: 6, color: "#92400e", fontWeight: 700 } }, `⚠ Sin cupos: ${textoSemanas(patrones.sinCupos)}. Verifica que sea correcto.`)
+  );
+}
+// ── Lectura de archivos ─────────────────────────────────────────────────────────
+function parsearAgendaXML(texto) {
+  const doc = new DOMParser().parseFromString(texto, "application/xml");
+  if (doc.querySelector("parsererror")) throw new Error("xml");
+  const cab = doc.querySelector("cabecera");
+  if (!cab) throw new Error("xml");
+  const g = (k) => cab.getAttribute(k) || "";
+  const cabecera = {
+    codigoRecurso: g("codigoRecurso"),
+    codigoAgenda: g("codigoAgenda"),
+    nombreProfesional: g("nombreProfesional"),
+    nombreAgenda: g("nombreAgenda"),
+    especialidad: g("especialidad"),
+    fechaInicio: g("fechaInicio"),
+    fechaTermino: g("fechaTermino"),
+    escalonada: g("escalonada") || "SI",
+    modalidadFinanciamiento: g("modalidadFinanciamiento") || "INSTITUCIONAL",
+    requiereFicha: g("requiereFicha") || "SI",
+    permiteVariasHoras: g("permiteVariasHoras") || "NO",
+    comentarioGeneral: g("comentarioGeneral")
+  };
+  const bloques = [...doc.querySelectorAll("bloque")].map((b) => {
+    const base = {
+      dia: b.getAttribute("dia"),
+      horaInicio: b.getAttribute("horaInicio"),
+      semana: b.getAttribute("semana") ? Number(b.getAttribute("semana")) : null,
+      intervalo: Number(b.getAttribute("intervalo")) || 15
+    };
+    const tipoEls = [...b.querySelectorAll("tipo")];
+    if (tipoEls.length) {
+      const tipos = tipoEls.map((t) => ({
+        tipoCupo: t.getAttribute("codigo"),
+        cantidad: Number(t.getAttribute("cantidad")) || 1
+      }));
+      return { ...base, tipos, tipoCupo: tipos[0].tipoCupo, cantidad: tipos.reduce((s, t) => s + t.cantidad, 0) };
+    }
+    return { ...base, tipoCupo: b.getAttribute("tipoCupo"), cantidad: Number(b.getAttribute("cantidad")) || 1 };
+  });
+  return { cabecera, bloques };
+}
+function cargarScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => {
+      s.remove();
+      reject(new Error("LECTOR"));
+    };
+    document.head.appendChild(s);
+  });
+}
+async function cargarLectorPDF() {
+  const base = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+  // Con el "worker" cargado en la misma página no depende de los permisos del iframe de Apps Script.
+  if (!window.pdfjsWorker) await cargarScript(base + "pdf.worker.min.js");
+  if (!window.pdfjsLib) await cargarScript(base + "pdf.min.js");
+  return window.pdfjsLib;
+}
+// Lee los PDF generados por este sistema, usando la posición de cada columna (en mm).
+async function parsearAgendaPDF(buffer) {
+  const lib = await cargarLectorPDF();
+  const pdf = await lib.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false }).promise;
+  const MM = 72 / 25.4;
+  const cabecera = {};
+  const bloques = [];
+  let enDetalle = false, totalDeclarado = null;
+  const aISO = (t) => {
+    const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec((t || "").trim());
+    return m ? `${m[3]}-${m[2]}-${m[1]}` : "";
+  };
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const pagina = await pdf.getPage(p);
+    const alto = pagina.view[3] / MM;
+    const items = (await pagina.getTextContent()).items.filter((i) => i.str && i.str.trim()).map((i) => {
+      const x = i.transform[4] / MM, w = i.width / MM;
+      return { t: i.str.trim(), x, c: x + w / 2, y: alto - i.transform[5] / MM };
+    });
+    if (p === 1) {
+      const leer = (etiqueta, x0, x1) => {
+        const e = items.find((i) => i.t === etiqueta && i.x < x0);
+        return e ? items.filter((i) => Math.abs(i.y - e.y) < 0.6 && i.x >= x0 && i.x < x1).sort((a, b) => a.x - b.x).map((i) => i.t).join(" ") : "";
+      };
+      cabecera.codigoRecurso = leer("CÓDIGO RECURSO", 59, 148);
+      cabecera.codigoAgenda = leer("CÓDIGO AGENDA", 197, 290);
+      cabecera.nombreProfesional = leer("NOMBRE PROFESIONAL", 59, 148);
+      cabecera.nombreAgenda = leer("NOMBRE AGENDA", 197, 290);
+      cabecera.escalonada = leer("ESCALONADA", 59, 148);
+      cabecera.fechaInicio = aISO(leer("FECHA INICIO", 197, 290));
+      cabecera.fechaTermino = aISO(leer("FECHA TÉRMINO", 197, 290));
+    }
+    const resumen = totalDeclarado === null && items.find((i) => i.t.startsWith("RESUMEN DE CUPOS") && i.x < 15);
+    if (resumen) {
+      const fila = items.filter((i) => Math.abs(i.y - resumen.y) < 0.6).sort((a, b) => a.x - b.x).map((i) => i.t).join(" ");
+      const m = /Total:\s*(\d+)/.exec(fila);
+      if (m) totalDeclarado = Number(m[1]);
+    }
+    let desdeY = 0;
+    if (!enDetalle) {
+      const d = items.find((i) => i.t === "DETALLE DE AGENDA" && i.x < 15);
+      if (!d) continue;
+      enDetalle = true;
+      desdeY = d.y;
+    }
+    // Límites de columnas: semana | día | hora | intervalo | tipo | cupos
+    const lim = [10, 37.7, 76.5, 101.4, 129.1, 256.5, 287];
+    const det = items.filter((i) => i.y > desdeY && i.y < 204);
+    const col = (n) => det.filter((i) => i.c >= lim[n] && i.c < lim[n + 1]);
+    const horas = col(2).filter((i) => /^\d{2}:\d{2}$/.test(i.t));
+    if (!horas.length) continue;
+    const filas = horas.map((h) => ({ h, 0: [], 1: [], 3: [], 4: [], 5: [] }));
+    [0, 1, 3, 4, 5].forEach((n) => col(n).forEach((i) => {
+      const f = filas.reduce((m, x) => Math.abs(x.h.y - i.y) < Math.abs(m.h.y - i.y) ? x : m);
+      if (Math.abs(f.h.y - i.y) < 40) f[n].push(i);
+    }));
+    filas.forEach((f) => {
+      const diaTxt = f[1].map((i) => i.t).join(" ");
+      const dia = DIAS.find((d) => diaTxt.includes(d));
+      const fecha = aISO((diaTxt.match(/\d{2}-\d{2}-\d{4}/) || [""])[0]);
+      const sem = /\bS(\d+)\b/.exec(f[0].map((i) => i.t).join(" "));
+      const intervalo = Number((f[3].find((i) => /^\d+$/.test(i.t)) || {}).t);
+      const cantidad = Number((f[5].find((i) => /^\d+$/.test(i.t)) || {}).t);
+      if (!dia || !intervalo || !cantidad || sem && !fecha) throw new Error("FORMATO");
+      const desglose = f[5].map((i) => i.t).join(" ").match(/[^\s:]+:\d+/g);
+      let tipos;
+      if (desglose) tipos = desglose.map((t) => ({ tipoCupo: t.split(":")[0], cantidad: Number(t.split(":")[1]) }));
+      else {
+        const cerca = f[4].slice().sort((a, b) => Math.abs(a.y - f.h.y) - Math.abs(b.y - f.h.y) || a.x - b.x)[0];
+        tipos = [{ tipoCupo: cerca ? cerca.t.split(/\s+/)[0] : "?", cantidad }];
+      }
+      bloques.push({ dia, fecha: fecha || null, semana: sem ? Number(sem[1]) : null, horaInicio: f.h.t, intervalo, cantidad, tipos, tipoCupo: tipos[0].tipoCupo });
+    });
+  }
+  // Si lo leído no cuadra con el total impreso en el PDF, no se da por bueno.
+  if (!enDetalle || totalDeclarado === null || totalDeclarado !== bloques.reduce((s, b) => s + b.cantidad, 0)) throw new Error("FORMATO");
+  return { cabecera, bloques };
+}
+// ── Revisión de topes ───────────────────────────────────────────────────────────
+function prepararSolicitud(nombreArchivo, { cabecera, bloques }) {
+  const reISO = /^\d{4}-\d{2}-\d{2}$/;
+  if (!cabecera.codigoRecurso || !cabecera.codigoAgenda || !reISO.test(cabecera.fechaInicio) || !reISO.test(cabecera.fechaTermino)) throw new Error("FORMATO");
+  const ini = new Date(cabecera.fechaInicio + "T00:00:00");
+  const fin = new Date(cabecera.fechaTermino + "T00:00:00");
+  const lunes1 = getLunes(ini);
+  const porFecha = {};
+  const agregar = (fecha, b) => {
+    if (fecha < cabecera.fechaInicio || fecha > cabecera.fechaTermino) return;
+    const desde = toMinutes(b.horaInicio);
+    (porFecha[fecha] = porFecha[fecha] || []).push({ dia: b.dia, ini: desde, fin: desde + b.intervalo * b.cantidad, intervalo: b.intervalo, cantidad: b.cantidad, tipos: tiposDe(b).map((t) => t.tipoCupo).join("+") });
+  };
+  bloques.forEach((b) => {
+    const dIdx = DIAS.indexOf(b.dia);
+    if (dIdx === -1 || !/^\d{2}:\d{2}$/.test(b.horaInicio || "")) throw new Error("FORMATO");
+    if (b.fecha) agregar(b.fecha, b);
+    else if (b.semana) agregar(fechaLocalISO(addDays(lunes1, (b.semana - 1) * 7 + dIdx)), b);
+    else for (let d = addDays(lunes1, dIdx); d <= fin; d = addDays(d, 7)) agregar(fechaLocalISO(d), b);
+  });
+  const fechas = Object.keys(porFecha).sort();
+  if (!fechas.length) throw new Error("SINCUPOS");
+  const esDacion = /Dación/i.test(cabecera.escalonada || "");
+  const huella = [];
+  fechas.forEach((f) => {
+    const lista = porFecha[f].sort((a, b) => a.ini - b.ini || a.fin - b.fin);
+    if (esDacion) {
+      // En dación cada cupo va por separado: se unen los seguidos para mostrar una sola franja.
+      porFecha[f] = lista.reduce((r, x) => {
+        const u = r[r.length - 1];
+        if (u && u.fin === x.ini && u.tipos === x.tipos && u.intervalo === x.intervalo) {
+          u.fin = x.fin;
+          u.cantidad += x.cantidad;
+        } else r.push({ ...x });
+        return r;
+      }, []);
+    }
+    huella.push(f + "=" + porFecha[f].map((x) => `${x.ini}-${x.fin}-${x.cantidad}-${x.tipos.split("+").sort().join("+")}`).join(","));
+  });
+  const nombreProf = (PROFESIONALES.get(cabecera.codigoRecurso) || cabecera.nombreProfesional || "").replace(/\s+/g, " ").trim();
+  return {
+    archivo: nombreArchivo,
+    recurso: cabecera.codigoRecurso,
+    profesional: nombreProf || `Recurso ${cabecera.codigoRecurso}`,
+    agenda: cabecera.codigoAgenda,
+    nombreAgenda: AGENDAS.get(cabecera.codigoAgenda) || cabecera.nombreAgenda || "",
+    fechaInicio: cabecera.fechaInicio,
+    fechaTermino: cabecera.fechaTermino,
+    porFecha,
+    huella: [cabecera.codigoRecurso, cabecera.codigoAgenda, cabecera.fechaInicio, cabecera.fechaTermino, ...huella].join("|")
+  };
+}
+function esRecursoGenerico(nombre) {
+  return /\b(REEMPLAZANTE|EQUIPO|ALTERNATIVO|MEDICOS|TECNOLOGOS?)\b/.test(nombre.toUpperCase());
+}
+function buscarTopes(solicitudes) {
+  const resultado = [];
+  for (let i = 0; i < solicitudes.length; i++) {
+    for (let j = i; j < solicitudes.length; j++) {
+      const A = solicitudes[i], B = solicitudes[j];
+      const mismoCodigo = A.recurso === B.recurso;
+      const mismoNombre = A.profesional === B.profesional && !/^Recurso /.test(A.profesional);
+      if (!mismoCodigo && !mismoNombre) continue;
+      const grupos = {};
+      Object.keys(A.porFecha).forEach((f) => {
+        const fa = A.porFecha[f], fb = B.porFecha[f];
+        if (!fb) return;
+        fa.forEach((a, ia) => fb.forEach((b, ib) => {
+          if (i === j && ib <= ia) return;
+          if (!(a.ini < b.fin && a.fin > b.ini)) return;
+          const k = [a.ini, a.fin, a.tipos, a.cantidad, b.ini, b.fin, b.tipos, b.cantidad].join("|");
+          (grupos[k] = grupos[k] || { a, b, ini: Math.max(a.ini, b.ini), fin: Math.min(a.fin, b.fin), fechas: [] }).fechas.push(f);
+        }));
+      });
+      const cruces = Object.values(grupos);
+      cruces.forEach((c) => {
+        c.fechas = [...new Set(c.fechas)].sort();
+        const idx = new Set(c.fechas.map((f) => ((new Date(f + "T12:00:00")).getDay() + 6) % 7));
+        c.dias = DIAS.filter((_, n) => idx.has(n));
+      });
+      cruces.sort((x, y) => DIAS.indexOf(x.dias[0]) - DIAS.indexOf(y.dias[0]) || x.ini - y.ini || x.fechas[0].localeCompare(y.fechas[0]));
+      if (!cruces.length) continue;
+      resultado.push({
+        A,
+        B,
+        interno: i === j,
+        cruces,
+        verificar: i === j ? "" : !mismoCodigo ? `El nombre del profesional es el mismo, pero los códigos de recurso son distintos (${A.recurso} y ${B.recurso}). Verifica si es la misma persona.` : esRecursoGenerico(A.profesional) ? "Este recurso es genérico y podría corresponder a personas distintas. Verifica antes de modificar." : ""
+      });
+    }
+  }
+  return resultado.sort((x, y) => (x.verificar ? 1 : 0) - (y.verificar ? 1 : 0));
+}
+function textoFechas(f) {
+  return f.length === 1 ? `el ${fmtFecha(f[0])}` : `${f.length} fechas, entre el ${fmtFecha(f[0])} y el ${fmtFecha(f[f.length - 1])}`;
+}
+function textoRecomendacion(t, cr) {
+  const nom = (s) => t.interno ? "el otro bloque" : `la agenda ${s.agenda} (${s.archivo})`;
+  const aPrimero = cr.a.ini <= cr.b.ini;
+  const [s1, x1, s2, x2] = aPrimero ? [t.A, cr.a, t.B, cr.b] : [t.B, cr.b, t.A, cr.a];
+  if (t.interno) return `deja el bloque de las ${minAHora(x2.ini)} desde las ${minAHora(x1.fin)}${x1.ini < x2.ini ? `, o termina el de las ${minAHora(x1.ini)} a las ${minAHora(x2.ini)}` : ""}.`;
+  return `inicia ${nom(s2)} a las ${minAHora(x1.fin)} o después${x1.ini < x2.ini ? `, o termina ${nom(s1)} a las ${minAHora(x2.ini)}` : ""}.`;
+}
+function RevisorTopes({ S, onVolver }) {
+  const [archivos, setArchivos] = useState([]);
+  const [procesando, setProcesando] = useState(false);
+  const [res, setRes] = useState(null);
+  const inputRef = useRef(null);
+  const agregarArchivos = (e) => {
+    const nuevos = [...e.target.files || []];
+    e.target.value = "";
+    if (!nuevos.length) return;
+    setArchivos((p) => [...p, ...nuevos]);
+    setRes(null);
+  };
+  const quitar = (i) => {
+    setArchivos((p) => p.filter((_, x) => x !== i));
+    setRes(null);
+  };
+  async function procesar() {
+    setProcesando(true);
+    setRes(null);
+    const ok = [], errores = [], duplicados = [];
+    for (const file of archivos) {
+      try {
+        let datos;
+        if (/\.xml$/i.test(file.name)) datos = parsearAgendaXML(await file.text());
+        else if (/\.pdf$/i.test(file.name)) datos = await parsearAgendaPDF(await file.arrayBuffer());
+        else throw new Error("TIPO");
+        const s = prepararSolicitud(file.name, datos);
+        const igual = ok.find((x) => x.huella === s.huella);
+        if (igual) duplicados.push({ archivo: file.name, igualA: igual.archivo });
+        else ok.push(s);
+      } catch (err) {
+        console.warn("Archivo no leído:", file.name, err);
+        const motivo = {
+          LECTOR: "No se pudo cargar el lector de PDF (revisa tu conexión). Intenta de nuevo o carga el XML.",
+          SINCUPOS: "La solicitud no tiene cupos dentro de sus fechas de inicio y término.",
+          TIPO: "Solo se aceptan archivos .xml y .pdf."
+        }[err && err.message] || "No detectamos bien el archivo. Carga el PDF original descargado de este sistema o, mejor, el XML.";
+        errores.push({ archivo: file.name, motivo });
+      }
+    }
+    setRes({ ok, errores, duplicados, topes: buscarTopes(ok) });
+    setProcesando(false);
+  }
+  const caja = (bg, bd, color) => ({ background: bg, border: `1.5px solid ${bd}`, color, borderRadius: 10, padding: "12px 16px", marginBottom: 12, fontSize: 13, lineHeight: 1.5 });
+  const ambar = caja("#fef3c7", "#f59e0b", "#78350f");
+  const nota = ce("div", { style: { ...ambar, display: "flex", gap: 10, borderWidth: 2 } }, ce("span", { style: { fontSize: 20 } }, "⚠️"), ce("div", null, ce("strong", null, "OBSERVACIÓN: "), "esta revisión compara ", ce("strong", null, "solo las solicitudes que cargas aquí"), ", entre ellas. ", ce("strong", null, "No revisa lo que ya está creado en SisMaule"), ", así que igual podría existir un tope con una agenda que ya esté en el sistema."));
+  const ficha = (s, x, interno) => ce(
+    "div",
+    { style: { background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 8, padding: "8px 12px", flex: "1 1 260px", minWidth: 0 } },
+    !interno && ce("div", { style: { fontWeight: 700, color: "#0f172a" } }, `Agenda ${s.agenda}`, s.nombreAgenda && ce("span", { style: { fontWeight: 400, color: "#475569" } }, ` · ${s.nombreAgenda}`)),
+    ce("div", null, `${minAHora(x.ini)} a ${minAHora(x.fin)} · ${x.cantidad} ${x.cantidad === 1 ? "cupo" : "cupos"} de ${x.intervalo} min · ${x.tipos}`),
+    !interno && ce("div", { style: { fontSize: 11, color: "#64748b", overflowWrap: "anywhere" } }, s.archivo)
+  );
+  const nTopes = res ? res.topes.filter((t) => !t.verificar).length : 0;
+  const nVer = res ? res.topes.length - nTopes : 0;
+  return ce(
+    "div",
+    null,
+    ce(
+      "div",
+      { style: { marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" } },
+      ce("div", null, ce("h2", { style: { fontSize: 22, fontWeight: 700, color: "#0f172a" } }, "Revisar tope de cupos"), ce("p", { style: { color: "#64748b", fontSize: 14, marginTop: 4 } }, "Carga las solicitudes que vas a enviar y revisa si un mismo profesional tiene horarios que se topan.")),
+      ce("button", { style: S.btnS, onClick: onVolver }, "← Volver a la agenda")
+    ),
+    nota,
+    ce(
+      "div",
+      { style: { ...S.card, padding: "18px 20px", marginBottom: 16 } },
+      ce("input", { ref: inputRef, type: "file", accept: ".xml,.pdf", multiple: true, style: { display: "none" }, onChange: agregarArchivos, "data-rol": "archivos-topes" }),
+      ce(
+        "div",
+        { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } },
+        ce("button", { style: { ...S.btnS, opacity: procesando ? 0.5 : 1 }, disabled: procesando, onClick: () => inputRef.current && inputRef.current.click() }, archivos.length ? "+ Agregar más archivos" : "Seleccionar archivos"),
+        archivos.length > 0 && ce("button", { style: S.btnP, className: "btn-p", disabled: procesando, onClick: procesar }, procesando ? "⏳ Revisando..." : `Procesar ${archivos.length} ${archivos.length === 1 ? "solicitud" : "solicitudes"}`),
+        archivos.length > 0 && !procesando && ce("button", { style: S.btnD, onClick: () => {
+          setArchivos([]);
+          setRes(null);
+        } }, "Quitar todos")
+      ),
+      ce("div", { style: { fontSize: 12, color: "#475569", marginTop: 10 } }, "Puedes cargar XML o PDF, varios a la vez. ", ce("strong", null, "Recomendamos el XML"), ". El PDF debe ser el original descargado de este sistema, no uno escaneado."),
+      archivos.length > 0 && ce("div", { style: { border: "1px solid #e2e8f0", borderRadius: 8, marginTop: 12 } }, archivos.map((f, i) => ce(
+        "div",
+        { key: i, style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "6px 12px", fontSize: 13, borderTop: i ? "1px solid #e2e8f0" : "none" } },
+        ce("span", { style: { overflowWrap: "anywhere" } }, `${i + 1}. ${f.name}`),
+        ce("button", { title: "Quitar archivo", disabled: procesando, style: { border: "none", background: "none", color: "#dc2626", fontSize: 16, cursor: "pointer" }, onClick: () => quitar(i) }, "×")
+      )))
+    ),
+    res && ce(
+      "div",
+      { "data-rol": "resultado-topes" },
+      res.errores.length > 0 && ce("div", { style: ambar }, ce("strong", null, `${res.errores.length === 1 ? "1 archivo quedó" : `${res.errores.length} archivos quedaron`} fuera de la revisión:`), res.errores.map((x, i) => ce("div", { key: i, style: { marginTop: 4, overflowWrap: "anywhere" } }, ce("strong", null, x.archivo), `: ${x.motivo}`))),
+      res.duplicados.length > 0 && ce("div", { style: caja("#f0f4ff", "#c7d2fe", "#3730a3") }, res.duplicados.map((d, i) => ce("div", { key: i, style: { overflowWrap: "anywhere" } }, ce("strong", null, d.archivo), " es la misma solicitud que ", ce("strong", null, d.igualA), ". Se contó una sola vez."))),
+      res.ok.length > 0 && (res.topes.length ? ce("div", { style: nTopes ? caja("#fef2f2", "#fca5a5", "#991b1b") : ambar }, ce("strong", { style: { fontSize: 15 } }, [nTopes && `Hay tope de horario en ${nTopes} ${nTopes === 1 ? "caso" : "casos"}`, nVer && `${nVer} ${nVer === 1 ? "posible tope" : "posibles topes"} por verificar`].filter(Boolean).join(" y ")), ce("div", null, nTopes ? "Te recomendamos modificar las solicitudes antes de enviarlas y volver a revisarlas." : "Verifica si corresponde a la misma persona antes de enviar las solicitudes.")) : ce("div", { style: res.errores.length ? ambar : caja("#f0fdf4", "#86efac", "#166534") }, ce("strong", { style: { fontSize: 15 } }, res.ok.length === 1 ? "✓ Sin topes dentro de la solicitud" : `✓ Sin topes entre las ${res.ok.length} solicitudes revisadas`), res.ok.length === 1 && ce("div", null, "Carga dos o más solicitudes para compararlas entre ellas."), res.errores.length > 0 && ce("div", null, "La revisión está incompleta: faltan los archivos que no se pudieron leer."))),
+      res.topes.map((t, ti) => ce(
+        "div",
+        { key: ti, style: { ...S.card, padding: "16px 20px", marginBottom: 12, border: `1.5px solid ${t.verificar ? "#f59e0b" : "#fca5a5"}`, fontSize: 13, lineHeight: 1.5 } },
+        ce("div", { style: { fontWeight: 700, fontSize: 15, color: t.verificar ? "#92400e" : "#dc2626" } }, t.verificar ? "Posible tope, verificar: " : t.interno ? "Tope dentro de la misma solicitud: " : "Tope de horario: ", t.A.profesional),
+        ce("div", { style: { color: "#475569", marginBottom: 6 } }, t.interno ? `Recurso ${t.A.recurso} · Agenda ${t.A.agenda} · ${t.A.archivo}` : `${t.A.recurso === t.B.recurso ? `Recurso ${t.A.recurso}` : `Recursos ${t.A.recurso} y ${t.B.recurso}`} · Agenda ${t.A.agenda} con agenda ${t.B.agenda}`),
+        t.verificar && ce("div", { style: { color: "#92400e", marginBottom: 6 } }, t.verificar),
+        !t.interno && t.A.agenda === t.B.agenda && ce("div", { style: { color: "#92400e", marginBottom: 6 } }, "Ambos archivos son de la misma agenda. Revisa que uno no sea una versión anterior del otro."),
+        t.cruces.map((cr, ci) => ce(
+          "div",
+          { key: ci, style: { borderTop: "1px solid #e2e8f0", padding: "10px 0" } },
+          ce("div", { style: { fontSize: 14, color: "#0f172a", marginBottom: 6 } }, ce("strong", null, `${unirY(cr.dias)}, de ${minAHora(cr.ini)} a ${minAHora(cr.fin)}`), ` · ${textoFechas(cr.fechas)}`),
+          ce("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 6 } }, ficha(t.A, cr.a, t.interno), ficha(t.B, cr.b, t.interno)),
+          ce("div", null, ce("strong", null, "Recomendación: "), textoRecomendacion(t, cr)),
+          cr.fechas.length > 1 && ce("details", { style: { marginTop: 4, color: "#475569" } }, ce("summary", { style: { cursor: "pointer" } }, `Ver las ${cr.fechas.length} fechas`), cr.fechas.map(fmtFecha).join(", "))
+        ))
+      ))
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // COMPONENTE PRINCIPAL
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -8506,6 +9003,7 @@ export default function AgendaMedica() {
   const [modalCopiar, setModalCopiar]       = useState(false);
   const [generandoPDF, setGenerandoPDF]     = useState(false);
   const [xmlError, setXmlError]             = useState("");
+  const [verRevisor, setVerRevisor]         = useState(false);
   const xmlInputRef = useRef(null);
 
   // jsPDF se carga bajo demanda en handlePrint
@@ -8635,6 +9133,18 @@ export default function AgendaMedica() {
     return { items, totalNuevo, totalControl, totalReceta, totalGeneral, porSemana };
   }, [bloquesValidos]);
 
+  // ── Semanas iguales (patrones) ───────────────────────────────────────────────
+  const patrones = useMemo(
+    () => calcularPatrones(bloquesValidos, semanas, diasDisponibles, cabecera.escalonada),
+    [bloquesValidos, semanas, diasDisponiblesPorSemana, cabecera.escalonada]
+  );
+  // Filas de "Cupos por semana": incluye las semanas sin cupos para que no pasen inadvertidas
+  const filasSemana = useMemo(() => {
+    const conCupos = Object.keys(resumenCupos.porSemana).map(Number);
+    return [...new Set([...conCupos, ...patrones ? semanas.map((s) => s.num) : []])].sort((a, b) => a - b);
+  }, [resumenCupos, patrones, semanas]);
+  const cuposDeSemana = (n) => resumenCupos.porSemana[n] || { total: 0, nuevo: 0, control: 0, receta: 0 };
+
   // ── Cupos filtrados en buscador ──────────────────────────────────────────────
   const cuposFiltrados = useMemo(() =>
     TIPOS_CUPO.filter(t =>
@@ -8682,6 +9192,18 @@ export default function AgendaMedica() {
   }
 
   // ── XML export / import ──────────────────────────────────────────────────────
+  // Dato informativo: no se usa al recargar el archivo
+  function patronesXML() {
+    if (!patrones) return "";
+    const p = patrones.grupos.map((g) => `    <patron letra="${g.letra}" semanas="${g.semanas.join(",")}"${g.parciales.length ? ` parciales="${g.parciales.join(",")}"` : ""}/>`);
+    return `\n  <resumenSemanas resultado="${patrones.titulo}"${patrones.sinCupos.length ? ` sinCupos="${patrones.sinCupos.join(",")}"` : ""}>\n${p.join("\n")}\n  </resumenSemanas>`;
+  }
+  // agenda_<código agenda>_recurso_<código recurso>_<día>_<mes>_<año de descarga>
+  function nombreArchivo(ext) {
+    const limpio = (s, d) => String(s || "").trim().replace(/[^A-Za-z0-9-]+/g, "") || d;
+    const [a, m, d] = fechaLocalISO(new Date()).split("-");
+    return `agenda_${limpio(cabecera.codigoAgenda, "medica")}_recurso_${limpio(cabecera.codigoRecurso, "sin_codigo")}_${d}_${m}_${a}.${ext}`;
+  }
   function generarXML() {
     const esc = s => String(s||"")
       .replace(/&/g,"&amp;").replace(/</g,"&lt;")
@@ -8715,7 +9237,7 @@ export default function AgendaMedica() {
   />
   <bloques>
 ${bXml}
-  </bloques>
+  </bloques>${patronesXML()}
 </agenda>`;
   }
 
@@ -8724,7 +9246,7 @@ ${bXml}
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement("a");
     a.href     = url;
-    a.download = `agenda_${cabecera.codigoAgenda || "medica"}.xml`;
+    a.download = nombreArchivo("xml");
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -8736,52 +9258,9 @@ ${bXml}
     const reader = new FileReader();
     reader.onload = ev => {
       try {
-        const parser = new DOMParser();
-        const doc    = parser.parseFromString(ev.target.result, "application/xml");
-        if (doc.querySelector("parsererror")) throw new Error();
-        const cab = doc.querySelector("cabecera");
-        if (!cab) throw new Error();
-        const g = k => cab.getAttribute(k) || "";
-        setCabecera({
-          codigoRecurso:          g("codigoRecurso"),
-          codigoAgenda:           g("codigoAgenda"),
-          nombreProfesional:      g("nombreProfesional"),
-          nombreAgenda:           g("nombreAgenda"),
-          especialidad:           g("especialidad"),
-          fechaInicio:            g("fechaInicio"),
-          fechaTermino:           g("fechaTermino"),
-          escalonada:             g("escalonada")             || "SI",
-          modalidadFinanciamiento:g("modalidadFinanciamiento")|| "INSTITUCIONAL",
-          requiereFicha:          g("requiereFicha")          || "SI",
-          permiteVariasHoras:     g("permiteVariasHoras")     || "NO",
-          comentarioGeneral:      g("comentarioGeneral"),
-        });
-        setBloques([...doc.querySelectorAll("bloque")].map(b => {
-          const base = {
-            dia:       b.getAttribute("dia"),
-            horaInicio:b.getAttribute("horaInicio"),
-            semana:    b.getAttribute("semana") ? Number(b.getAttribute("semana")) : null,
-            intervalo: Number(b.getAttribute("intervalo")) || 15,
-          };
-          const tipoEls = [...b.querySelectorAll("tipo")];
-          if (tipoEls.length) {
-            const tipos = tipoEls.map(t => ({
-              tipoCupo: t.getAttribute("codigo"),
-              cantidad: Number(t.getAttribute("cantidad")) || 1,
-            }));
-            return {
-              ...base,
-              tipos,
-              tipoCupo: tipos[0].tipoCupo,
-              cantidad: tipos.reduce((s, t) => s + t.cantidad, 0),
-            };
-          }
-          return {
-            ...base,
-            tipoCupo: b.getAttribute("tipoCupo"),
-            cantidad: Number(b.getAttribute("cantidad")) || 1,
-          };
-        }));
+        const datos = parsearAgendaXML(ev.target.result);
+        setCabecera(datos.cabecera);
+        setBloques(datos.bloques);
         setSemanaActual(1);
       } catch {
         setXmlError("Archivo .xml inválido. Asegúrate de que sea un archivo generado por esta app.");
@@ -8930,8 +9409,7 @@ ${bXml}
       y += 4;
 
       // ── RESUMEN DE CUPOS ──────────────────────────────────────────────────────
-      const { items: ri, totalGeneral, totalNuevo, totalControl, totalReceta, porSemana } = resumenCupos;
-      const semOrd = Object.keys(porSemana).map(Number).sort((a, b) => a - b);
+      const { items: ri, totalGeneral, totalNuevo, totalControl, totalReceta } = resumenCupos;
       const hayReceta = totalReceta > 0;
 
       checkPage(10);
@@ -8960,62 +9438,67 @@ ${bXml}
       });
       y += CHIP_H + 4;
 
-      // Tabla de cupos por semana (solo si hay más de una)
-      if (semOrd.length > 1) {
-        checkPage(HEADER_H + semOrd.length * LINE_H + LINE_H + 4);
+      // Resumen de semanas iguales y tabla de cupos por semana
+      if (patrones) {
+        const textos = [
+          ...patrones.lineas.map((l) => `Patrón ${l.letra}: ${l.texto}`),
+          ...patrones.sinCupos.length ? [`ATENCIÓN, sin cupos: ${textoSemanas(patrones.sinCupos)}`] : []
+        ];
+        setFont("normal", 8);
+        const lineas = textos.flatMap((t) => doc.splitTextToSize(t, PW - MAR * 2 - 6));
+        const altoCaja = 7.5 + lineas.length * 4.2 + (lineas.length ? 1 : 0);
+        checkPage(altoCaja + 4);
+        setFill(...patrones.todasIguales ? [240, 253, 244] : [239, 246, 255]);
+        setDraw(...patrones.todasIguales ? [134, 239, 172] : [147, 197, 253]);
+        doc.rect(MAR, y, PW - MAR * 2, altoCaja, "FD");
+        setFont("bold", 9.5);
+        setColor(30, 58, 138);
+        doc.text(`SEMANAS: ${patrones.titulo}`, MAR + 3, y + 5);
+        setFont("normal", 8);
+        setColor(30, 30, 30);
+        lineas.forEach((l, i) => doc.text(l, MAR + 3, y + 9.5 + i * 4.2));
+        y += altoCaja + 2;
+      }
+      if (filasSemana.length > 1) {
+        const altoTabla = 6 + HEADER_H + (filasSemana.length + 1) * LINE_H + 4;
+        checkPage(Math.min(altoTabla, 40));
         setFont("bold", 8);
         setColor(50, 50, 50);
         doc.text("CUPOS POR SEMANA", MAR, y + 4);
         y += 6;
-
-        const SW  = PW - MAR * 2;
-        const SC  = hayReceta ? [SW*0.45, SW*0.15, SW*0.15, SW*0.15, SW*0.10] : [SW*0.52, SW*0.16, SW*0.16, SW*0.16];
-        const SH  = ["Semana","Total","Nuevo","Control", ...(hayReceta?["Receta"]:[])];
-
-        // Header
-        let sx = MAR;
-        SH.forEach((h, i) => {
-          cell(sx, y, SC[i], HEADER_H - 1, h, { fill:[30,58,138], bold:true, size:8, align:"center", color:[255,255,255] });
-          sx += SC[i];
-        });
-        y += HEADER_H - 1;
-
-        semOrd.forEach((sn, idx) => {
-          checkPage(LINE_H + 1);
-          const s  = porSemana[sn];
-          const si = semanas.find(x => x.num === sn);
-          const rango = si ? `${fmtFecha(si.lunes.toISOString().slice(0,10))} – ${fmtFecha(si.domingo.toISOString().slice(0,10))}` : "";
-          const rowFill = idx % 2 === 0 ? [255,255,255] : [245,247,255];
-          sx = MAR;
-          const cols = [
-            { v:`Sem ${sn}  ${rango}`, align:"left"   },
-            { v:String(s.total),       align:"center"  },
-            { v:String(s.nuevo),       align:"center"  },
-            { v:String(s.control),     align:"center"  },
-            ...(hayReceta ? [{ v:String(s.receta), align:"center" }] : []),
-          ];
+        const SW = PW - MAR * 2;
+        const pesos = [patrones ? 0.24 : 0.52, ...Array(hayReceta ? 4 : 3).fill(patrones ? 0.09 : 0.16), ...patrones ? [hayReceta ? 0.4 : 0.49] : []];
+        const sumaPesos = pesos.reduce((s, p) => s + p, 0);
+        const SC = pesos.map((p) => SW * p / sumaPesos);
+        const SH = ["Semana", "Total", "Nuevo", "Control", ...hayReceta ? ["Receta"] : [], ...patrones ? ["Patrón de semana"] : []];
+        const filaTabla = (cols, alto, opts) => {
+          let sx = MAR;
           cols.forEach((col, i) => {
-            cell(sx, y, SC[i], LINE_H, col.v, { fill:rowFill, size:8, align:col.align });
+            cell(sx, y, SC[i], alto, col, { size: 8, align: i === 0 || patrones && i === SC.length - 1 ? "left" : "center", ...opts });
             sx += SC[i];
           });
-          y += LINE_H;
+          y += alto;
+        };
+        const encabezado = () => filaTabla(SH, HEADER_H - 1, { fill: [30, 58, 138], bold: true, align: "center", color: [255, 255, 255] });
+        encabezado();
+        filasSemana.forEach((sn, idx) => {
+          if (checkPage(LINE_H + 1)) encabezado();
+          const s = cuposDeSemana(sn);
+          const si = semanas.find((x) => x.num === sn);
+          const pt = patrones && patrones.porSemana[sn];
+          const rango = si ? `${fmtFecha(si.lunes.toISOString().slice(0, 10))} – ${fmtFecha(si.domingo.toISOString().slice(0, 10))}` : "";
+          filaTabla([
+            sn ? `Sem ${sn}  ${rango}` : "Todas (cupos mensuales)",
+            String(s.total),
+            String(s.nuevo),
+            String(s.control),
+            ...hayReceta ? [String(s.receta)] : [],
+            ...patrones ? [pt ? `${pt.letra ? `${pt.letra}  -  ` : ""}${pt.texto}` : ""] : []
+          ], LINE_H, { fill: pt && pt.alerta ? [254, 243, 199] : idx % 2 === 0 ? [255, 255, 255] : [245, 247, 255] });
         });
-
-        // Fila total
         checkPage(LINE_H + 1);
-        sx = MAR;
-        const totCols = [
-          { v:"TOTAL",              align:"left"   },
-          { v:String(totalGeneral), align:"center" },
-          { v:String(totalNuevo),   align:"center" },
-          { v:String(totalControl), align:"center" },
-          ...(hayReceta ? [{ v:String(totalReceta), align:"center" }] : []),
-        ];
-        totCols.forEach((col, i) => {
-          cell(sx, y, SC[i], LINE_H, col.v, { fill:[224,231,255], bold:true, size:8, align:col.align });
-          sx += SC[i];
-        });
-        y += LINE_H + 4;
+        filaTabla(["TOTAL", String(totalGeneral), String(totalNuevo), String(totalControl), ...hayReceta ? [String(totalReceta)] : [], ...patrones ? [""] : []], LINE_H, { fill: [224, 231, 255], bold: true });
+        y += 4;
       }
 
       // ── DETALLE DE AGENDA ─────────────────────────────────────────────────────
@@ -9192,7 +9675,7 @@ ${bXml}
         doc.text(`Agenda: ${cabecera.nombreAgenda || cabecera.codigoAgenda}   Profesional: ${cabecera.nombreProfesional}`, MAR, PH - 4);
       }
 
-      doc.save(`agenda_${cabecera.codigoAgenda || "medica"}.pdf`);
+      doc.save(nombreArchivo("pdf"));
     } catch (err) {
       console.error("Error generando PDF:", err);
       alert("Error al generar el PDF. Revisa la consola para más detalles.");
@@ -9262,14 +9745,17 @@ ${bXml}
     setModalOpen(false);
   }
 
-  function copiarSemana1() {
-    const s1 = bloques.filter(b => b.semana === 1);
-    if (!s1.length) return;
+  // Copia la semana en la que está posicionado el usuario a todas las demás
+  const bloquesSemanaActual = bloquesValidos.filter((b) => b.semana === semanaActual);
+  const diasSemanaActual = diasDisponibles(semanaActual);
+  const bloquesAReemplazar = bloquesValidos.filter((b) => b.semana && b.semana !== semanaActual).length;
+  function copiarSemanaActual() {
+    if (!bloquesSemanaActual.length) return;
     setBloques([
-      ...s1,
-      ...semanas.filter(s => s.num !== 1).flatMap(s =>
-        s1.filter(b => diasDisponibles(s.num).includes(b.dia)).map(b => ({ ...b, semana:s.num, ...(b.tipos ? { tipos: b.tipos.map(t => ({ ...t })) } : {}) }))
-      ),
+      ...bloques.filter((b) => !b.semana || b.semana === semanaActual),
+      ...semanas.filter((s) => s.num !== semanaActual).flatMap(
+        (s) => bloquesSemanaActual.filter((b) => diasDisponibles(s.num).includes(b.dia)).map((b) => ({ ...b, semana: s.num, ...b.tipos ? { tipos: b.tipos.map((t) => ({ ...t })) } : {} }))
+      )
     ]);
     setModalCopiar(false);
   }
@@ -9340,6 +9826,11 @@ ${bXml}
                       {s.nuevo   > 0 && <span style={{ color:"#1d4ed8" }}>N:{s.nuevo}</span>}
                       {s.control > 0 && <span style={{ color:"#16a34a" }}>C:{s.control}</span>}
                       {s.receta  > 0 && <span style={{ color:"#854d0e" }}>R:{s.receta}</span>}
+                      {patrones?.porSemana[sn]?.letra && (
+                        <span title={`Patrón ${patrones.porSemana[sn].letra}: ${patrones.porSemana[sn].texto}`}>
+                          <ChipPatron letra={patrones.porSemana[sn].letra} />
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -9397,7 +9888,13 @@ ${bXml}
       <div style={{ maxWidth:1200, margin:"0 auto", padding:"28px 20px" }}>
 
         {/* ════════════════════ PASO 1 ════════════════════ */}
+        {/* Revisor de topes: queda montado en el paso 1 para no perder los archivos al volver */}
         {step === 1 && (
+          <div style={{ display:verRevisor?"block":"none" }}>
+            <RevisorTopes S={S} onVolver={() => setVerRevisor(false)} />
+          </div>
+        )}
+        {step === 1 && !verRevisor && (
           <div>
             <div style={{ marginBottom:20 }}>
               <h2 style={{ fontSize:22, fontWeight:700, color:"#0f172a" }}>Datos de la Agenda</h2>
@@ -9411,9 +9908,10 @@ ${bXml}
                   <div style={{ fontSize:12, fontWeight:700, color:"#1d4ed8", textTransform:"uppercase", marginBottom:4 }}>Cargar agenda desde archivo XML</div>
                   <div style={{ fontSize:11, color:"#4338ca" }}>Selecciona un .xml generado anteriormente para precargar todos los datos.</div>
                 </div>
-                <div>
+                <div style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
                   <input ref={xmlInputRef} type="file" accept=".xml" style={{ display:"none" }} onChange={cargarDesdeXML} />
                   <button style={S.btnP} className="btn-p" onClick={() => xmlInputRef.current?.click()}>Seleccionar archivo .xml</button>
+                  <button style={{ ...S.btnS, color:"#b45309", borderColor:"#f59e0b" }} onClick={() => setVerRevisor(true)}>🔍 Revisar tope de cupos</button>
                 </div>
               </div>
               {xmlError && (
@@ -9621,10 +10119,10 @@ ${bXml}
                       ))}
                     </div>
                   </div>
-                  {bloques.filter(b => b.semana===1).length > 0 && (
+                  {bloquesSemanaActual.length > 0 && (
                     <button onClick={() => setModalCopiar(true)}
                       style={{ background:"#f0fdf4", color:"#16a34a", border:"1.5px solid #86efac", borderRadius:8, padding:"7px 14px", fontSize:12, fontWeight:700, cursor:"pointer", fontFamily:"inherit", whiteSpace:"nowrap" }}>
-                      📋 Copiar Sem 1 → Todas
+                      📋 Copiar Sem {semanaActual} → Todas
                     </button>
                   )}
                 </div>
@@ -9779,7 +10277,7 @@ ${bXml}
 
               {/* ── Resumen de cupos en vista previa ── */}
               {bloques.length > 0 && (() => {
-                const semOrd = Object.keys(resumenCupos.porSemana).map(Number).sort((a,b)=>a-b);
+                const semOrd = filasSemana;
                 return (
                   <div style={{ margin:"12px 0", border:"1px solid #c7d2fe", borderRadius:8, overflow:"hidden" }}>
                     <div style={{ background:"#1e3a8a", color:"#fff", padding:"7px 12px", display:"flex", flexWrap:"wrap", gap:16, alignItems:"center", fontSize:12 }}>
@@ -9803,6 +10301,7 @@ ${bXml}
                     </div>
                     {semOrd.length > 1 && (
                       <div style={{ background:"#fff", padding:"8px 12px" }}>
+                        <AvisoPatrones patrones={patrones} />
                         <div style={{ fontSize:11, fontWeight:700, color:"#374151", textTransform:"uppercase", marginBottom:6 }}>Cupos por semana</div>
                         <table style={{ width:"100%", borderCollapse:"collapse", fontSize:11 }}>
                           <thead>
@@ -9811,26 +10310,33 @@ ${bXml}
                               <th style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center" }}>Total</th>
                               <th style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center" }}>NUEVO</th>
                               <th style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center" }}>CONTROL</th>
-                              {semOrd.some(sn => resumenCupos.porSemana[sn].receta > 0) && (
+                              {semOrd.some(sn => cuposDeSemana(sn).receta > 0) && (
                                 <th style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center" }}>RECETA</th>
                               )}
+                              {patrones && <th style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"left" }}>PATRÓN DE SEMANA</th>}
                             </tr>
                           </thead>
                           <tbody>
                             {semOrd.map((sn, idx) => {
-                              const s = resumenCupos.porSemana[sn];
+                              const s = cuposDeSemana(sn);
+                              const pt = patrones?.porSemana[sn];
                               const si = semanas.find(x => x.num === sn);
-                              const hayReceta = semOrd.some(n => resumenCupos.porSemana[n].receta > 0);
+                              const hayReceta = semOrd.some(n => cuposDeSemana(n).receta > 0);
                               return (
-                                <tr key={sn} style={{ background:idx%2===0?"#fff":"#f5f7ff" }}>
+                                <tr key={sn} style={{ background:pt?.alerta?"#fef3c7":idx%2===0?"#fff":"#f5f7ff" }}>
                                   <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px", fontWeight:600, color:"#1d4ed8" }}>
-                                    Sem {sn}
+                                    {sn ? `Sem ${sn}` : "Todas (cupos mensuales)"}
                                     {si && <span style={{ fontWeight:400, color:"#6366f1", marginLeft:6, fontSize:10 }}>{fmtFecha(si.lunes.toISOString().slice(0,10))} al {fmtFecha(si.domingo.toISOString().slice(0,10))}</span>}
                                   </td>
                                   <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px", textAlign:"center", fontWeight:700 }}>{s.total}</td>
                                   <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px", textAlign:"center", color:"#1d4ed8" }}>{s.nuevo}</td>
                                   <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px", textAlign:"center", color:"#16a34a" }}>{s.control}</td>
                                   {hayReceta && <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px", textAlign:"center", color:"#854d0e" }}>{s.receta}</td>}
+                                  {patrones && (
+                                    <td style={{ border:"1px solid #e2e8f0", padding:"4px 8px" }}>
+                                      {pt?.letra && <ChipPatron letra={pt.letra} />}{pt && ` ${pt.texto}`}
+                                    </td>
+                                  )}
                                 </tr>
                               );
                             })}
@@ -9839,9 +10345,10 @@ ${bXml}
                               <td style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center" }}>{resumenCupos.totalGeneral}</td>
                               <td style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center", color:"#1d4ed8" }}>{resumenCupos.totalNuevo}</td>
                               <td style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center", color:"#16a34a" }}>{resumenCupos.totalControl}</td>
-                              {semOrd.some(sn => resumenCupos.porSemana[sn].receta > 0) && (
+                              {semOrd.some(sn => cuposDeSemana(sn).receta > 0) && (
                                 <td style={{ border:"1px solid #c7d2fe", padding:"4px 8px", textAlign:"center", color:"#854d0e" }}>{resumenCupos.totalReceta}</td>
                               )}
+                              {patrones && <td style={{ border:"1px solid #c7d2fe" }} />}
                             </tr>
                           </tbody>
                         </table>
@@ -10112,21 +10619,29 @@ ${bXml}
         </div>
       )}
 
-      {/* ════════ Modal copiar semana 1 ════════ */}
+      {/* ════════ Modal copiar semana ════════ */}
       {modalCopiar && (
         <div style={{ position:"fixed", inset:0, background:"rgba(15,23,42,0.5)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:1000 }}
           onClick={() => setModalCopiar(false)}>
           <div style={{ background:"#fff", borderRadius:16, padding:28, width:420, maxWidth:"95vw", boxShadow:"0 20px 60px rgba(0,0,0,0.2)", textAlign:"center" }}
             onClick={e => e.stopPropagation()}>
             <div style={{ fontSize:40, marginBottom:12 }}>📋</div>
-            <div style={{ fontSize:17, fontWeight:700, color:"#0f172a", marginBottom:8 }}>Copiar Semana 1 a todas las semanas</div>
+            <div style={{ fontSize:17, fontWeight:700, color:"#0f172a", marginBottom:8 }}>Copiar Semana {semanaActual} a todas las semanas</div>
             <div style={{ fontSize:13, color:"#64748b", lineHeight:1.6, marginBottom:20 }}>
-              Se copiarán los {bloques.filter(b=>b.semana===1).length} bloques de la Semana 1 a las demás semanas,
+              Se {bloquesSemanaActual.length === 1 ? "copiará 1 bloque" : `copiarán ${bloquesSemanaActual.length} bloques`} de la Semana {semanaActual} a las demás semanas,
               respetando los días disponibles de cada período.
+              {bloquesAReemplazar > 0 && (
+                <div style={{ marginTop:8, color:"#92400e", fontWeight:600 }}>Los cupos que ya tengan las otras semanas serán reemplazados.</div>
+              )}
+              {diasSemanaActual.length < 7 && (
+                <div style={{ marginTop:8, background:"#fef3c7", border:"1px solid #f59e0b", borderRadius:8, padding:"8px 10px", color:"#78350f" }}>
+                  ⚠ La Semana {semanaActual} está cortada: solo tiene {textoDias(diasSemanaActual)} dentro del período. Las demás semanas quedarán sin cupos los otros días.
+                </div>
+              )}
             </div>
             <div style={{ display:"flex", gap:10, justifyContent:"center" }}>
               <button style={S.btnS} onClick={() => setModalCopiar(false)}>Cancelar</button>
-              <button style={S.btnP} className="btn-p" onClick={copiarSemana1}>✓ Sí, copiar a todas</button>
+              <button style={S.btnP} className="btn-p" onClick={copiarSemanaActual}>✓ Sí, copiar a todas</button>
             </div>
           </div>
         </div>
